@@ -1,7 +1,11 @@
 [sqlfluff]
 dialect = duckdb
-templater = raw
+templater = placeholder
 max_line_length = 100
+
+[sqlfluff:templater:placeholder]
+param_regex = \$(?P<param_name>[a-zA-Z_][a-zA-Z0-9_]*)
+query_text = 'sample'
 
 [sqlfluff:indentation]
 indent_unit = space

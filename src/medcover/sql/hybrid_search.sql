@@ -39,9 +39,8 @@ WITH filtered AS (
 bm25_scored AS (
     SELECT
         f.chunk_id,
-        fts_main_chunks.MATCH_BM25(f.chunk_id, p.query_text) AS bm25_score
+        fts_main_chunks.MATCH_BM25(f.chunk_id, $query_text) AS bm25_score
     FROM filtered AS f
-    CROSS JOIN search_params AS p
 ),
 
 bm25_ranked AS (

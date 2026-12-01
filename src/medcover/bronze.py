@@ -37,6 +37,8 @@ _CMS_STATUS_MAP: dict[str, str] = {
     "A": "ACTIVE",
     "ACTIVE": "ACTIVE",
     "CURRENT": "ACTIVE",
+    "P": "PROPOSED",
+    "PROPOSED": "PROPOSED",
     "R": "RETIRED",
     "RETIRED": "RETIRED",
 }
@@ -51,6 +53,8 @@ _EFFECTIVE_DATE_KEYS: tuple[str, ...] = (
     "effective_date",
     "rev_eff_date",
     "orig_det_eff_date",
+    "article_eff_date",
+    "article_pub_date",
     "orig_eff_date",
     "ncd_efctv_dt",
 )
@@ -60,6 +64,9 @@ _RETIRED_DATE_KEYS: tuple[str, ...] = (
     "ret_date",
     "ent_det_end_date",
     "rev_end_date",
+    "article_end_date",
+    "article_rev_end_date",
+    "date_retired",
     "ncd_trmntn_dt",
 )
 
@@ -127,7 +134,7 @@ _CSV_TABLE_SPECS: tuple[_CsvTableSpec, ...] = (
     ),
     _CsvTableSpec(
         kind="doc",
-        required_headers=frozenset({"lcd_id", "lcd_version"}),
+        required_headers=frozenset({"lcd_id", "lcd_version", "title"}),
         marker_headers=frozenset({"title", "indication", "raw_html"}),
         id_columns=("lcd_id",),
         version_column="lcd_version",
@@ -148,7 +155,7 @@ _CSV_TABLE_SPECS: tuple[_CsvTableSpec, ...] = (
     ),
     _CsvTableSpec(
         kind="doc",
-        required_headers=frozenset({"article_id", "article_version"}),
+        required_headers=frozenset({"article_id", "article_version", "title"}),
         marker_headers=frozenset({"title", "description", "raw_html"}),
         id_columns=("article_id",),
         version_column="article_version",
@@ -193,6 +200,9 @@ def ingest_zip_or_dir(
     ingested_at = datetime.now(tz=UTC)
     documents: list[dict[str, Any]] = []
     crosswalks: list[dict[str, Any]] = []
+    contractor_names: dict[tuple[str, str], str] = {}
+    contractor_names_by_id: dict[str, str] = {}
+    doc_contractors: dict[tuple[str, int], set[tuple[str, str]]] = {}
     recognized_tables = 0
     replace_all_doc_crosswalks = False
     refreshed_doc_types: set[str] = set()
@@ -200,6 +210,12 @@ def ingest_zip_or_dir(
     for csv_name, raw_bytes in _iter_csv_payloads(input_path):
         headers, rows = _parse_csv_bytes(raw_bytes)
         if not headers:
+            continue
+        if _is_contractor_lookup(headers):
+            _collect_contractor_names(rows, contractor_names, contractor_names_by_id)
+            continue
+        if _is_doc_contractor_link(headers):
+            _collect_doc_contractors(rows, headers, doc_contractors)
             continue
         spec = _match_table_spec(headers)
         if spec is None:
@@ -227,6 +243,14 @@ def ingest_zip_or_dir(
     if recognized_tables == 0:
         msg = f"No recognized CMS policy or crosswalk CSV tables found in {input_path}"
         raise ValueError(msg)
+
+    if doc_contractors and (contractor_names or contractor_names_by_id):
+        _apply_contractor_jurisdictions(
+            documents,
+            doc_contractors=doc_contractors,
+            contractor_names=contractor_names,
+            contractor_names_by_id=contractor_names_by_id,
+        )
 
     return write_bronze_tables(
         documents=documents,
@@ -289,15 +313,16 @@ def write_bronze_tables(
             if key not in keys_to_replace:
                 retained_codes.append(existing_code)
 
-    merged_codes = sorted(
-        [*retained_codes, *incoming_codes],
-        key=lambda row: (
+    deduped_codes: dict[tuple[str, int, str, str], dict[str, Any]] = {}
+    for row in [*retained_codes, *incoming_codes]:
+        code_key = (
             str(row["doc_id"]),
             int(row["version"]),
             str(row["code_system"]),
             str(row["code"]),
-        ),
-    )
+        )
+        deduped_codes[code_key] = row
+    merged_codes = [deduped_codes[key] for key in sorted(deduped_codes)]
     codes_table = pa.Table.from_pylist(merged_codes, schema=BRONZE_CROSSWALKS_ARROW_SCHEMA)
     validate_arrow_table(codes_table, BRONZE_CROSSWALKS_ARROW_SCHEMA)
     pq.write_table(codes_table, codes_path)
@@ -356,9 +381,18 @@ def _iter_zip_csv_bytes(
     source_label: str,
 ) -> Iterator[tuple[str, bytes]]:
     with zipfile.ZipFile(zip_source) as archive:
-        for member in sorted(archive.namelist()):
+        members = sorted(archive.namelist())
+        lower_members = {Path(member).name.lower() for member in members}
+        for member in members:
             lower = member.lower()
             if member.endswith("/"):
+                continue
+            member_name = Path(member).name.lower()
+            if (
+                member_name.startswith("current_")
+                and member_name.endswith(".zip")
+                and f"all_{member_name.removeprefix('current_')}" in lower_members
+            ):
                 continue
             if lower.endswith(".zip"):
                 yield from _iter_zip_csv_bytes(
@@ -367,6 +401,83 @@ def _iter_zip_csv_bytes(
                 )
             elif lower.endswith(".csv"):
                 yield f"{source_label}!{member}", archive.read(member)
+
+
+def _is_contractor_lookup(headers: set[str]) -> bool:
+    return {"contractor_id", "contractor_version", "contractor_bus_name"}.issubset(headers)
+
+
+def _is_doc_contractor_link(headers: set[str]) -> bool:
+    if not {"contractor_id", "contractor_version"}.issubset(headers):
+        return False
+    return {"lcd_id", "lcd_version"}.issubset(headers) or {
+        "article_id",
+        "article_version",
+    }.issubset(headers)
+
+
+def _collect_contractor_names(
+    rows: Iterable[Mapping[str, str]],
+    by_key: dict[tuple[str, str], str],
+    by_id: dict[str, str],
+) -> None:
+    for row in rows:
+        lowered = {k.strip().lower(): v for k, v in row.items() if k is not None}
+        cid = parse_optional_str(lowered.get("contractor_id"))
+        cver = parse_optional_str(lowered.get("contractor_version"))
+        bus_name = parse_optional_str(lowered.get("contractor_bus_name"))
+        if cid and bus_name:
+            by_id[cid] = bus_name
+            if cver:
+                by_key[(cid, cver)] = bus_name
+
+
+def _collect_doc_contractors(
+    rows: Iterable[Mapping[str, str]],
+    headers: set[str],
+    doc_contractors: dict[tuple[str, int], set[tuple[str, str]]],
+) -> None:
+    if {"lcd_id", "lcd_version"}.issubset(headers):
+        id_col, ver_col, prefix, allowed = "lcd_id", "lcd_version", "L", ("L", "DL")
+    else:
+        id_col, ver_col, prefix, allowed = "article_id", "article_version", "A", ("A", "DA")
+
+    for row in rows:
+        lowered = {k.strip().lower(): v for k, v in row.items() if k is not None}
+        raw_id = parse_optional_str(lowered.get(id_col))
+        version = parse_optional_int(lowered.get(ver_col))
+        cid = parse_optional_str(lowered.get("contractor_id"))
+        cver = parse_optional_str(lowered.get("contractor_version")) or ""
+        if not (raw_id and version is not None and cid):
+            continue
+        upper = raw_id.upper()
+        doc_id = upper if upper.startswith(allowed) else f"{prefix}{upper}"
+        doc_contractors.setdefault((doc_id, version), set()).add((cid, cver))
+
+
+def _apply_contractor_jurisdictions(
+    documents: list[dict[str, Any]],
+    *,
+    doc_contractors: Mapping[tuple[str, int], set[tuple[str, str]]],
+    contractor_names: Mapping[tuple[str, str], str],
+    contractor_names_by_id: Mapping[str, str],
+) -> None:
+    for doc in documents:
+        if doc.get("mac_jurisdiction"):
+            continue
+        links = doc_contractors.get((str(doc["doc_id"]), int(doc["version"])))
+        if not links:
+            continue
+        names = sorted(
+            {
+                name
+                for cid, cver in links
+                if (name := contractor_names.get((cid, cver)) or contractor_names_by_id.get(cid))
+            }
+        )
+        if names:
+            doc["mac_jurisdiction"] = ", ".join(names)
+            doc["source_sha256"] = _compute_source_sha256(doc)
 
 
 def _decode_csv_bytes(raw_bytes: bytes) -> str:

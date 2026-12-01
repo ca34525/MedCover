@@ -77,14 +77,16 @@ def chunk_markdown(
     default_heading: str,
     token_limit: int = 450,
     token_overlap: int = 60,
+    max_chunk_tokens: int | None = None,
 ) -> list[MarkdownChunk]:
     """Split policy Markdown into heading-scoped, table-safe chunks within a token budget.
 
-    Inputs: cleaned Markdown policy body, fallback heading, token budget, and overlap tokens.
+    Inputs: cleaned Markdown policy body, fallback heading, soft token budget, overlap tokens,
+    and optional hard ``max_chunk_tokens`` ceiling for pathological oversized table rows.
     Output grain: ordered list of ``MarkdownChunk`` values covering the document.
-    Invariants: splits on Markdown headings first, preserves complete Markdown table rows
-    (repeating headers on large tables and never slicing table tails for overlap), and emits
-    non-empty chunks in linear time.
+    Invariants: splits on Markdown headings first, preserves complete Markdown table rows up to
+    ``max_chunk_tokens`` (repeating headers on large tables and never slicing table tails for
+    overlap), and emits non-empty chunks in linear time.
     """
     sections = _split_markdown_sections(markdown_text, default_heading=default_heading)
     chunks: list[MarkdownChunk] = []
@@ -97,6 +99,7 @@ def chunk_markdown(
             blocks,
             token_limit=token_limit,
             token_overlap=token_overlap,
+            max_chunk_tokens=max_chunk_tokens,
         ):
             cleaned = text.strip()
             if cleaned:
@@ -279,31 +282,48 @@ def _is_markdown_table(block: str) -> bool:
     return len(lines) >= 2 and lines[0].startswith("|") and lines[1].startswith("|")
 
 
-def _split_large_table(table_block: str, *, token_limit: int) -> list[tuple[str, int]]:
+def _split_large_table(
+    table_block: str,
+    *,
+    token_limit: int,
+    max_chunk_tokens: int | None = None,
+) -> list[tuple[str, int]]:
     lines = [line for line in table_block.splitlines() if line.strip()]
     row_tokens = [count_tokens(line) for line in lines]
     total_tokens = sum(row_tokens)
     if len(lines) <= 2 or total_tokens <= token_limit:
-        return [(table_block, total_tokens)]
+        raw_pieces = [(table_block, total_tokens)]
+    else:
+        header_lines = lines[:2]
+        header_tokens = row_tokens[0] + row_tokens[1]
+        raw_pieces = []
+        current_rows: list[str] = list(header_lines)
+        current_tokens = header_tokens
 
-    header_lines = lines[:2]
-    header_tokens = row_tokens[0] + row_tokens[1]
-    pieces: list[tuple[str, int]] = []
-    current_rows: list[str] = list(header_lines)
-    current_tokens = header_tokens
+        for row, tokens in zip(lines[2:], row_tokens[2:], strict=True):
+            if len(current_rows) > 2 and current_tokens + tokens > token_limit:
+                raw_pieces.append(("\n".join(current_rows), current_tokens))
+                current_rows = [*header_lines, row]
+                current_tokens = header_tokens + tokens
+            else:
+                current_rows.append(row)
+                current_tokens += tokens
 
-    for row, tokens in zip(lines[2:], row_tokens[2:], strict=True):
-        if len(current_rows) > 2 and current_tokens + tokens > token_limit:
-            pieces.append(("\n".join(current_rows), current_tokens))
-            current_rows = [*header_lines, row]
-            current_tokens = header_tokens + tokens
+        if len(current_rows) > 2:
+            raw_pieces.append(("\n".join(current_rows), current_tokens))
+
+    if max_chunk_tokens is None:
+        return raw_pieces
+
+    bounded: list[tuple[str, int]] = []
+    for piece_text, piece_tokens in raw_pieces:
+        if piece_tokens <= max_chunk_tokens:
+            bounded.append((piece_text, piece_tokens))
         else:
-            current_rows.append(row)
-            current_tokens += tokens
-
-    if len(current_rows) > 2:
-        pieces.append(("\n".join(current_rows), current_tokens))
-    return pieces
+            bounded.extend(
+                _split_large_prose(piece_text, token_limit=max_chunk_tokens, token_overlap=0)
+            )
+    return bounded
 
 
 def _split_large_prose(
@@ -316,7 +336,15 @@ def _split_large_prose(
     if total_tokens <= token_limit:
         return [(block, total_tokens)]
 
-    words = block.split()
+    words: list[str] = []
+    for raw_word in block.split():
+        if count_tokens(raw_word) <= token_limit:
+            words.append(raw_word)
+        else:
+            # Break pathological punctuation/URL runs that exceed token_limit without spaces.
+            sub_tokens = _TOKEN_RE.findall(raw_word)
+            for idx in range(0, len(sub_tokens), token_limit):
+                words.append("".join(sub_tokens[idx : idx + token_limit]))
     word_tokens = [count_tokens(word) for word in words]
     pieces: list[tuple[str, int]] = []
     start = 0
@@ -378,13 +406,18 @@ def _pack_blocks(
     *,
     token_limit: int,
     token_overlap: int,
+    max_chunk_tokens: int | None = None,
 ) -> list[tuple[str, int]]:
     expanded: list[_BlockPiece] = []
     for block in blocks:
         if _is_markdown_table(block):
             expanded.extend(
                 _BlockPiece(text=text, token_count=tokens, is_table=True, skip_overlap=True)
-                for text, tokens in _split_large_table(block, token_limit=token_limit)
+                for text, tokens in _split_large_table(
+                    block,
+                    token_limit=token_limit,
+                    max_chunk_tokens=max_chunk_tokens,
+                )
             )
         else:
             prose_pieces = _split_large_prose(
@@ -477,6 +510,7 @@ def _build_candidate_chunks(
             default_heading=title,
             token_limit=settings.chunk_token_limit,
             token_overlap=settings.chunk_token_overlap,
+            max_chunk_tokens=settings.max_chunk_tokens,
         )
         for chunk_index, chunk in enumerate(doc_chunks):
             chunk_id = f"{doc_id}_v{version}_c{chunk_index:04d}"
@@ -534,12 +568,24 @@ def _load_prior_embeddings(
 
 
 def _embed_with_fastembed(texts: Sequence[str], *, settings: Settings) -> list[list[float]]:
+    if not texts:
+        return []
     cache_dir = settings.resolved_fastembed_cache_dir()
     model = TextEmbedding(
         model_name=settings.embedding_model,
         cache_dir=str(cache_dir) if cache_dir is not None else None,
     )
-    return [list(vector.tolist()) for vector in model.embed(list(texts))]
+    # Sort by length so each ONNX batch pads only to its local max length, then restore order.
+    order = sorted(range(len(texts)), key=lambda idx: len(texts[idx]))
+    sorted_texts = [texts[idx] for idx in order]
+    vectors: list[list[float]] = [[] for _ in range(len(texts))]
+    for orig_idx, vector in zip(
+        order,
+        model.embed(sorted_texts, batch_size=32),
+        strict=True,
+    ):
+        vectors[orig_idx] = list(vector.tolist())
+    return vectors
 
 
 def _apply_incremental_embeddings(

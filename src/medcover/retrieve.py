@@ -309,7 +309,11 @@ class HybridRetriever:
         cur = self.cursor()
         try:
             cur.register("search_params", params_table)
-            rows = cur.sql(self._sql).to_arrow_table().to_pylist()
+            rows = (
+                cur.sql(self._sql, params={"query_text": request.query})
+                .to_arrow_table()
+                .to_pylist()
+            )
         finally:
             cur.close()
 
@@ -493,7 +497,6 @@ def _build_search_params_table(
 ) -> pa.Table:
     schema = pa.schema(
         [
-            pa.field("query_text", pa.string(), nullable=False),
             pa.field("query_embedding", pa.list_(pa.float32(), embedding_dim), nullable=False),
             pa.field("as_of_date", pa.date32(), nullable=True),
             pa.field("hcpcs_code", pa.string(), nullable=True),
@@ -508,7 +511,6 @@ def _build_search_params_table(
     return pa.Table.from_pylist(
         [
             {
-                "query_text": request.query,
                 "query_embedding": list(query_embedding),
                 "as_of_date": request.as_of_date,
                 "hcpcs_code": request.hcpcs_code,

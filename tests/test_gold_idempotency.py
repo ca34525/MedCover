@@ -43,6 +43,34 @@ def test_chunk_markdown_preserves_table_rows_on_split() -> None:
                 assert line.startswith("|") and line.endswith("|")
 
 
+def test_chunk_markdown_enforces_max_chunk_tokens_on_oversized_table_row() -> None:
+    """Verify soft budget preserves normal rows while max_chunk_tokens caps mega table cells."""
+    mega_cell = " ".join(f"clinical{i}" for i in range(120))
+    md = f"## Evidence\n\n| Study | Notes |\n| --- | --- |\n| Chang2016 | {mega_cell} |"
+
+    # Soft limit 50 keeps the single row intact when under max_chunk_tokens=200.
+    intact = chunk_markdown(
+        md,
+        default_heading="Test",
+        token_limit=50,
+        token_overlap=10,
+        max_chunk_tokens=200,
+    )
+    assert len(intact) == 1
+    assert intact[0].token_count > 50
+
+    # When a single pathological row exceeds max_chunk_tokens=80, split to honor hard ceiling.
+    capped = chunk_markdown(
+        md,
+        default_heading="Test",
+        token_limit=50,
+        token_overlap=10,
+        max_chunk_tokens=80,
+    )
+    assert len(capped) >= 2
+    assert all(chunk.token_count <= 80 for chunk in capped)
+
+
 def test_chunk_markdown_does_not_duplicate_overlap_on_long_paragraph() -> None:
     """Verify a prose paragraph exceeding token_limit applies overlap once, not twice."""
     words = [f"word{i}" for i in range(451)]

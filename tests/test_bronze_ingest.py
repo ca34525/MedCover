@@ -195,3 +195,80 @@ def test_bronze_partial_bundle_preserves_other_family_crosswalks_and_rejects_gar
         row["code"] for row in codes if row["doc_id"] == "L35399" and row["version"] == 1
     ]
     assert l35399_codes == ["72148"]
+
+
+def test_cms_article_auxiliary_tables_contractor_mac_and_all_data_dedup(tmp_path: Path) -> None:
+    """Verify real CMS article tables ignore code-description CSVs, resolve MACs, and dedup zips."""
+    all_art_csv_buf = io.BytesIO()
+    with zipfile.ZipFile(all_art_csv_buf, "w") as inner:
+        inner.writestr(
+            "article.csv",
+            "article_id,article_version,title,description,article_eff_date,article_pub_date,"
+            "article_end_date,date_retired,status\n"
+            '54137,2,Response to Comments,"<p>Published RTC body</p>",,'
+            "2015-10-01 00:00:00,,,A\n"
+            '52725,38,Retired Article,"<p>Retired body</p>",2025-10-01 00:00:00,,'
+            "2026-03-05 00:00:00,2026-03-12 11:05:29.433000,R\n"
+            '57143,3,Proposed Article,"<p>Draft body</p>",,,,,P\n',
+        )
+        # Auxiliary code CSV has article_id/article_version/description (no title): must be ignored.
+        inner.writestr(
+            "article_x_bill_code.csv",
+            "article_id,article_version,bill_code_id,description\n"
+            "54137,2,011X,Should never overwrite article\n",
+        )
+        inner.writestr(
+            "article_x_hcpc_code.csv",
+            "article_id,article_version,hcpc_code_id\n54137,2,J1561\n54137,2,J1561\n",
+        )
+        inner.writestr(
+            "contractor.csv",
+            "contractor_id,contractor_version,contractor_bus_name\n"
+            "139,2,Noridian Healthcare Solutions LLC\n"
+            "140,2,CGS Administrators LLC\n",
+        )
+        inner.writestr(
+            "article_x_contractor.csv",
+            "article_id,article_version,contractor_id,contractor_version\n"
+            "54137,2,139,2\n"
+            "54137,2,140,2\n"
+            "52725,38,139,2\n",
+        )
+
+    all_art_buf = io.BytesIO()
+    with zipfile.ZipFile(all_art_buf, "w") as z:
+        z.writestr("all_article_csv.zip", all_art_csv_buf.getvalue())
+
+    # Redundant current_article.zip inside the same outer all_data.zip should be skipped.
+    cur_art_csv_buf = io.BytesIO()
+    with zipfile.ZipFile(cur_art_csv_buf, "w") as inner:
+        inner.writestr(
+            "article.csv",
+            "article_id,article_version,title,description,article_eff_date,status\n"
+            '54137,2,Should Be Skipped,"<p>Duplicate current</p>",2020-01-01,A\n',
+        )
+    cur_art_buf = io.BytesIO()
+    with zipfile.ZipFile(cur_art_buf, "w") as z:
+        z.writestr("current_article_csv.zip", cur_art_csv_buf.getvalue())
+
+    all_data_zip = tmp_path / "all_data.zip"
+    with zipfile.ZipFile(all_data_zip, "w") as outer:
+        outer.writestr("all_article.zip", all_art_buf.getvalue())
+        outer.writestr("current_article.zip", cur_art_buf.getvalue())
+
+    res = ingest_zip_or_dir(all_data_zip, tmp_path / "bronze")
+    docs = {row["doc_id"]: row for row in pq.read_table(res.documents_path).to_pylist()}
+    codes = pq.read_table(res.crosswalks_path).to_pylist()
+
+    assert res.total_documents == 3
+    assert docs["A54137"]["title"] == "Response to Comments"
+    assert docs["A54137"]["effective_date"] == date(2015, 10, 1)
+    assert docs["A54137"]["mac_jurisdiction"] == (
+        "CGS Administrators LLC, Noridian Healthcare Solutions LLC"
+    )
+    assert docs["A52725"]["retired_date"] == date(2026, 3, 5)
+    assert docs["A52725"]["status"] == "RETIRED"
+    assert docs["A57143"]["status"] == "PROPOSED"
+    assert docs["A57143"]["effective_date"] is None
+    assert len(codes) == 1
+    assert codes[0]["code"] == "J1561"
