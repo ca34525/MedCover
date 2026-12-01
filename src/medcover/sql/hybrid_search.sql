@@ -32,7 +32,7 @@ WITH filtered AS (
         AND (
             p.mac_jurisdiction IS NULL
             OR c.doc_type = 'NCD'
-            OR LOWER(COALESCE(c.mac_jurisdiction, '')) = LOWER(p.mac_jurisdiction)
+            OR CONTAINS(LOWER(COALESCE(c.mac_jurisdiction, '')), LOWER(p.mac_jurisdiction))
         )
 ),
 

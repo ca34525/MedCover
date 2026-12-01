@@ -1,0 +1,168 @@
+[
+  {
+    "query_id": "p01_ncd_fdg_pet_oncology",
+    "query": "Does Medicare cover FDG PET scans for solid tumor initial anti-tumor treatment strategy?",
+    "expected_doc_ids": ["NCD220.6.17"],
+    "as_of_date": "2026-12-01"
+  },
+  {
+    "query_id": "p02_ncd_colorectal_screening",
+    "query": "Medicare coverage frequency and age criteria for colorectal cancer screening tests and stool DNA",
+    "expected_doc_ids": ["NCD210.3"],
+    "as_of_date": "2026-12-01"
+  },
+  {
+    "query_id": "p03_ncd_home_oxygen",
+    "query": "Arterial PaO2 and oxygen saturation SpO2 criteria for Medicare home use of oxygen therapy",
+    "expected_doc_ids": ["NCD240.2"],
+    "as_of_date": "2026-12-01"
+  },
+  {
+    "query_id": "p04_ncd_icd_defibrillators",
+    "query": "Left ventricular ejection fraction LVEF threshold and shared decision making for implantable cardioverter defibrillators",
+    "expected_doc_ids": ["NCD20.4"],
+    "doc_type": "NCD",
+    "as_of_date": "2026-12-01"
+  },
+  {
+    "query_id": "p05_ncd_lung_cancer_ldct",
+    "query": "Pack-year smoking history and age eligibility for lung cancer screening with low dose CT LDCT",
+    "expected_doc_ids": ["NCD210.14"],
+    "as_of_date": "2026-12-01"
+  },
+  {
+    "query_id": "p06_ncd_tavr",
+    "query": "Heart team and symptomatic severe aortic stenosis requirements for transcatheter aortic valve replacement TAVR",
+    "expected_doc_ids": ["NCD20.32"],
+    "as_of_date": "2026-12-01"
+  },
+  {
+    "query_id": "p07_ncd_dbs_visible_under_mac",
+    "query": "Deep brain stimulation coverage for essential tremor and Parkinson disease",
+    "expected_doc_ids": ["NCD160.24"],
+    "mac_jurisdiction": "Novitas Solutions, Inc.",
+    "as_of_date": "2026-12-01"
+  },
+  {
+    "query_id": "p08_lcd_glucose_monitors_joint_dme_noridian",
+    "query": "Continuous glucose monitor CGM and home blood glucose monitor insulin therapy coverage criteria",
+    "expected_doc_ids": ["L33822"],
+    "doc_type": "LCD",
+    "mac_jurisdiction": "Noridian Healthcare Solutions, LLC",
+    "as_of_date": "2026-12-01"
+  },
+  {
+    "query_id": "p09_lcd_pap_sleep_apnea_joint_dme_cgs",
+    "query": "Positive airway pressure PAP CPAP device AHI criteria and adherence requirements for obstructive sleep apnea",
+    "expected_doc_ids": ["L33718"],
+    "doc_type": "LCD",
+    "mac_jurisdiction": "CGS Administrators, LLC",
+    "as_of_date": "2026-12-01"
+  },
+  {
+    "query_id": "p10_lcd_oral_appliances_osa_hcpcs",
+    "query": "Custom fabricated oral appliance mandibular advancement device for obstructive sleep apnea",
+    "expected_doc_ids": ["L33611"],
+    "doc_type": "LCD",
+    "hcpcs_code": "E0486",
+    "as_of_date": "2026-12-01"
+  },
+  {
+    "query_id": "p11_lcd_cataract_noridian",
+    "query": "Visual acuity and functional impairment indications for cataract surgery in adults",
+    "expected_doc_ids": ["L34203"],
+    "doc_type": "LCD",
+    "mac_jurisdiction": "Noridian Healthcare Solutions, LLC",
+    "as_of_date": "2026-12-01"
+  },
+  {
+    "query_id": "p12_lcd_mohs_palmetto",
+    "query": "Indications and high-risk anatomic locations for Mohs micrographic surgery",
+    "expected_doc_ids": ["L33436"],
+    "doc_type": "LCD",
+    "mac_jurisdiction": "Palmetto GBA",
+    "as_of_date": "2026-12-01"
+  },
+  {
+    "query_id": "p13_article_facet_joint_codes",
+    "query": "Billing and coding guidelines for facet joint interventions for pain management",
+    "expected_doc_ids": ["A56670"],
+    "doc_type": "ARTICLE",
+    "hcpcs_code": "0213T",
+    "icd10_code": "M47.812",
+    "mac_jurisdiction": "Novitas Solutions, Inc.",
+    "as_of_date": "2026-12-01"
+  },
+  {
+    "query_id": "p14_article_mohs_cgs_codes",
+    "query": "Billing and coding for Mohs micrographic surgery cutaneous malignancy diagnosis codes",
+    "expected_doc_ids": ["A56836"],
+    "doc_type": "ARTICLE",
+    "hcpcs_code": "17311",
+    "icd10_code": "C00.0",
+    "mac_jurisdiction": "CGS Administrators, LLC",
+    "as_of_date": "2026-12-01"
+  },
+  {
+    "query_id": "p15_article_bevacizumab_wellpoint",
+    "query": "Billing and coding for bevacizumab and biosimilars intravitreal or oncologic use",
+    "expected_doc_ids": ["A52370"],
+    "doc_type": "ARTICLE",
+    "hcpcs_code": "67028",
+    "icd10_code": "C17.0",
+    "mac_jurisdiction": "Wellpoint Federal",
+    "as_of_date": "2026-12-01"
+  },
+  {
+    "query_id": "p16_article_botulinum_noridian_codes",
+    "query": "Billing and coding for botulinum toxin injections for dystonia and spasticity",
+    "expected_doc_ids": ["A57185"],
+    "doc_type": "ARTICLE",
+    "hcpcs_code": "31570",
+    "icd10_code": "G24.02",
+    "mac_jurisdiction": "Noridian Healthcare Solutions, LLC",
+    "as_of_date": "2026-12-01"
+  },
+  {
+    "query_id": "p17_retired_mrgfus_historical_2025",
+    "query": "Magnetic-resonance-guided focused ultrasound surgery MRgFUS for essential tremor",
+    "expected_doc_ids": ["L38506"],
+    "doc_type": "LCD",
+    "mac_jurisdiction": "First Coast Service Options, Inc.",
+    "as_of_date": "2025-06-01"
+  },
+  {
+    "query_id": "p18_retired_mrgfus_excluded_current",
+    "query": "Magnetic-resonance-guided focused ultrasound surgery MRgFUS for essential tremor",
+    "expected_doc_ids": [],
+    "forbidden_doc_ids": ["L38506"],
+    "doc_type": "LCD",
+    "mac_jurisdiction": "First Coast Service Options, Inc.",
+    "as_of_date": "2026-12-01"
+  },
+  {
+    "query_id": "p19_retired_thrombophilia_historical_2025",
+    "query": "MolDX genetic testing for hypercoagulability and thrombophilia Factor V Leiden 81240",
+    "expected_doc_ids": ["A56899"],
+    "hcpcs_code": "81240",
+    "mac_jurisdiction": "Palmetto GBA",
+    "as_of_date": "2025-06-01"
+  },
+  {
+    "query_id": "p20_retired_thrombophilia_excluded_current",
+    "query": "MolDX genetic testing for hypercoagulability and thrombophilia Factor V Leiden 81240",
+    "expected_doc_ids": [],
+    "forbidden_doc_ids": ["A56899"],
+    "hcpcs_code": "81240",
+    "mac_jurisdiction": "Palmetto GBA",
+    "as_of_date": "2026-12-01"
+  },
+  {
+    "query_id": "p21_retired_thrombophilia_all_dates",
+    "query": "MolDX genetic testing for hypercoagulability and thrombophilia Factor V Leiden 81240",
+    "expected_doc_ids": ["A56899"],
+    "hcpcs_code": "81240",
+    "mac_jurisdiction": "Palmetto GBA",
+    "as_of_date": null
+  }
+]

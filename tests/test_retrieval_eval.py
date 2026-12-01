@@ -204,6 +204,63 @@ def test_hybrid_retrieval_filters_as_of_date_codes_type_and_mac_with_ncds(
         assert {chunk.doc_id for chunk in cataract_lcd_only.chunks} == {"L35041"}
 
 
+def test_hybrid_retrieval_matches_single_mac_within_joint_dme_mac_policy(tmp_path: Path) -> None:
+    """Verify filtering by a single MAC matches joint DME policies while excluding other MACs."""
+    from medcover.bronze import ingest_zip_or_dir
+
+    csv_path = tmp_path / "joint_mac.csv"
+    joint_mac = "CGS Administrators, LLC, Noridian Healthcare Solutions, LLC"
+    body = '"<h2>Criteria</h2><p>Continuous glucose monitor insulin therapy.</p>"'
+    csv_path.write_text(
+        "doc_id,doc_type,version,title,mac_jurisdiction,effective_date,retired_date,status,raw_html\n"
+        f'L33822,LCD,70,Glucose Monitors,"{joint_mac}",2024-10-01,,ACTIVE,{body}\n'
+        f'L39999,LCD,1,Other Glucose Policy,"Palmetto GBA",2024-10-01,,ACTIVE,{body}\n',
+        encoding="utf-8",
+    )
+    settings = Settings(data_dir=tmp_path)
+    ingest_zip_or_dir(csv_path, settings.bronze_dir)
+    silver_res = build_silver(settings)
+    build_gold(
+        settings,
+        bronze_docs=silver_res.bronze_docs,
+        quarantined_docs=silver_res.quarantined_docs,
+        embed_fn=_hashed_bow_embed,
+    )
+
+    with HybridRetriever(
+        settings.gold_dir / "index.duckdb",
+        settings=settings,
+        embed_fn=_hashed_bow_embed,
+    ) as retriever:
+        noridian_hits = retriever.search(
+            RetrieveRequest(
+                query="continuous glucose monitor insulin therapy",
+                as_of_date=date(2026, 1, 1),
+                mac_jurisdiction="Noridian Healthcare Solutions, LLC",
+            )
+        )
+        assert {chunk.doc_id for chunk in noridian_hits.chunks} == {"L33822"}
+
+        cgs_hits = retriever.search(
+            RetrieveRequest(
+                query="continuous glucose monitor insulin therapy",
+                as_of_date=date(2026, 1, 1),
+                mac_jurisdiction="CGS Administrators, LLC",
+            )
+        )
+        assert {chunk.doc_id for chunk in cgs_hits.chunks} == {"L33822"}
+
+
+def test_prod_eval_queries_file_is_valid() -> None:
+    """Verify curated production golden eval queries parse cleanly against EvalQuery schema."""
+    from medcover.eval import load_eval_queries
+
+    queries = load_eval_queries(Path("config/eval_queries_prod.json"))
+    assert len(queries) >= 15
+    assert any(item.forbidden_doc_ids for item in queries)
+    assert any(item.as_of_date is None for item in queries)
+
+
 def test_hybrid_retrieval_handles_zero_vectors_and_retirement_boundary(tmp_path: Path) -> None:
     """Verify NaN cosine distances degrade to BM25 and exact retired_date is excluded."""
     settings = Settings(data_dir=tmp_path)

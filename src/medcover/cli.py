@@ -136,6 +136,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Evaluate against isolated sample build artifacts.",
     )
+    eval_cmd.add_argument(
+        "--queries",
+        dest="queries_path",
+        default=None,
+        help="Optional path to golden evaluation queries JSON.",
+    )
 
     return parser
 
@@ -233,7 +239,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "eval":
         if args.sample:
             settings = settings.model_copy(update={"data_dir": settings.data_dir / "sample"})
-        report = evaluate_retrieval(settings)
+        report = evaluate_retrieval(
+            settings,
+            queries_path=Path(args.queries_path) if args.queries_path is not None else None,
+        )
         print(json.dumps(report.model_dump(mode="json"), indent=2))
         return 0 if report.passed else 1
 
