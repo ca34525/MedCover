@@ -12,6 +12,7 @@ from medcover.bronze import ingest_sample_fixtures, ingest_zip_or_dir
 from medcover.config import get_settings
 from medcover.eval import evaluate_retrieval
 from medcover.gold import build_gold
+from medcover.publish import publish_release
 from medcover.retrieve import RetrieveRequest, retrieve_chunks
 from medcover.silver import build_silver
 
@@ -58,6 +59,28 @@ def build_parser() -> argparse.ArgumentParser:
         "--local",
         action="store_true",
         help="Publish to the local releases directory instead of S3.",
+    )
+    publish.add_argument(
+        "--sample",
+        action="store_true",
+        help="Publish isolated sample build artifacts.",
+    )
+    publish.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Run full WAP staging, audit, and eval without mutating latest.json.",
+    )
+    publish.add_argument(
+        "--queries",
+        dest="queries_path",
+        default=None,
+        help="Optional path to golden evaluation queries JSON.",
+    )
+    publish.add_argument(
+        "--summary-out",
+        dest="summary_path",
+        default=None,
+        help="Optional path to write the Markdown scorecard summary.",
     )
 
     query = subparsers.add_parser(
@@ -154,6 +177,37 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         print(json.dumps(gold_res.manifest.model_dump(mode="json"), indent=2))
         return 0
+
+    if args.command == "publish":
+        if args.sample:
+            settings = settings.model_copy(update={"data_dir": settings.data_dir / "sample"})
+        publish_res = publish_release(
+            settings,
+            local=args.local,
+            dry_run=args.dry_run,
+            queries_path=Path(args.queries_path) if args.queries_path is not None else None,
+            summary_path=Path(args.summary_path) if args.summary_path is not None else None,
+        )
+        print(
+            json.dumps(
+                {
+                    "run_id": publish_res.run_id,
+                    "passed": publish_res.passed,
+                    "published": publish_res.published,
+                    "dry_run": publish_res.dry_run,
+                    "target": publish_res.target,
+                    "latest_uri": publish_res.latest_uri,
+                    "failed_checks": [check.name for check in publish_res.audit.failed_checks],
+                    "recall_at_5": (
+                        publish_res.eval_report.recall_at_5
+                        if publish_res.eval_report is not None
+                        else None
+                    ),
+                },
+                indent=2,
+            )
+        )
+        return 0 if publish_res.passed else 1
 
     if args.command == "query":
         if args.sample:

@@ -270,16 +270,26 @@ class HybridRetriever:
             chunks=chunks,
         )
 
+    def warmup(self) -> None:
+        """Eagerly load the FastEmbed ONNX model into memory when no custom ``embed_fn`` is set.
+
+        Inputs: none.
+        Output grain: ``None``.
+        Invariants: no-op when ``embed_fn`` is injected or the model is already initialized.
+        """
+        if self._embed_fn is None and self._model is None:
+            cache_dir = self._settings.resolved_fastembed_cache_dir()
+            self._model = TextEmbedding(
+                model_name=self._settings.embedding_model,
+                cache_dir=str(cache_dir) if cache_dir is not None else None,
+            )
+
     def _embed_query(self, query: str) -> list[float]:
         if self._embed_fn is not None:
             vectors = self._embed_fn([query])
         else:
-            if self._model is None:
-                cache_dir = self._settings.resolved_fastembed_cache_dir()
-                self._model = TextEmbedding(
-                    model_name=self._settings.embedding_model,
-                    cache_dir=str(cache_dir) if cache_dir is not None else None,
-                )
+            self.warmup()
+            assert self._model is not None
             vectors = [list(vec.tolist()) for vec in self._model.embed([query])]
 
         if len(vectors) != 1 or len(vectors[0]) != self._settings.embedding_dim:

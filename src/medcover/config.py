@@ -1,9 +1,9 @@
 """Typed runtime configuration for the MedCover pipeline and serving layer."""
 
 from pathlib import Path
-from typing import Self
+from typing import Any, Self
 
-from pydantic import Field, model_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -18,6 +18,7 @@ class Settings(BaseSettings):
     )
 
     data_dir: Path = Field(default=Path("data"))
+    data_run_id: str | None = Field(default=None)
     sample_fixtures_dir: Path = Field(default=Path("tests/fixtures/mcd_sample"))
     eval_queries_path: Path = Field(default=Path("tests/eval_queries.json"))
 
@@ -29,6 +30,13 @@ class Settings(BaseSettings):
 
     s3_bucket: str | None = Field(default=None)
     s3_prefix: str = Field(default="gold")
+
+    @field_validator("data_run_id", "s3_bucket", mode="before")
+    @classmethod
+    def _blank_str_to_none(cls, value: Any) -> Any:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value.strip() if isinstance(value, str) else value
 
     cms_api_base_url: str = Field(default="https://api.coverage.cms.gov")
 

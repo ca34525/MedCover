@@ -52,6 +52,19 @@ class RunManifest(BaseModel):
         return (self.quarantined_docs / total) if total > 0 else 0.0
 
 
+class LatestRelease(BaseModel):
+    """Atomic release pointer written to ``latest.json`` after all WAP audit gates pass."""
+
+    run_id: str = Field(min_length=1)
+    chunks_uri: str = Field(min_length=1)
+    index_uri: str = Field(min_length=1)
+    manifest_uri: str = Field(min_length=1)
+    eval_report_uri: str = Field(min_length=1)
+    quarantine_uri: str = Field(min_length=1)
+    duckdb_storage_version: str = Field(min_length=1)
+    embedding_model: str = Field(min_length=1)
+
+
 def parse_optional_str(value: Any) -> str | None:
     """Normalize a nullable value to a stripped non-empty string or ``None``.
 
