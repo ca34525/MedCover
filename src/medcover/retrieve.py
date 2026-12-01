@@ -13,22 +13,24 @@ import duckdb
 import httpx
 import pyarrow as pa
 from fastembed import TextEmbedding
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from medcover.config import Settings, get_settings
 from medcover.contracts import DocType, parse_optional_str
 from medcover.sql import load_sql
 
 EmbedFn = Callable[[Sequence[str]], list[list[float]]]
-LLMProvider = Literal["openai", "anthropic", "gemini"]
+LLMProvider = Literal["openai", "anthropic", "gemini", "ollama"]
 
 _DEFAULT_MODELS: dict[LLMProvider, str] = {
     "openai": "gpt-4o-mini",
     "anthropic": "claude-3-5-haiku-latest",
     "gemini": "gemini-2.5-flash",
+    "ollama": "gemma4:12b",
 }
 
 _MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_OLLAMA_MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}(?::[A-Za-z0-9._-]{1,32})?$")
 _BRACKET_GROUP_RE = re.compile(r"\[([^\[\]\n]{1,80})\](?!\()")
 _POLICY_ID_RE = re.compile(r"^[A-Za-z]+[0-9][A-Za-z0-9._-]*$")
 
@@ -46,14 +48,21 @@ _SYSTEM_PROMPT = (
 )
 
 
-def validate_model_name(model: str) -> str:
-    """Validate an LLM model identifier against the strict URL-safe character policy.
+def validate_model_name(model: str, *, allow_tag: bool = False) -> str:
+    """Validate an LLM model identifier against the strict character policy.
 
-    Inputs: non-empty model identifier string.
+    Inputs: non-empty model identifier string and optional ``allow_tag`` flag for local Ollama
+    ``name:tag`` syntax (sent strictly in JSON body, never interpolated into URLs).
     Output grain: single stripped, validated model string.
     Invariants: rejects path traversal, query strings, whitespace, and strings >64 chars.
     """
     cleaned = model.strip()
+    if allow_tag:
+        if len(cleaned) > 64 or ".." in cleaned or not _OLLAMA_MODEL_NAME_RE.match(cleaned):
+            msg = "model must match ^[A-Za-z0-9._-]{1,64}(:[A-Za-z0-9._-]{1,32})?$ (max 64 chars)"
+            raise ValueError(msg)
+        return cleaned
+
     if not _MODEL_NAME_RE.match(cleaned):
         msg = "model must match ^[A-Za-z0-9._-]{1,64}$"
         raise ValueError(msg)
@@ -62,6 +71,22 @@ def validate_model_name(model: str) -> str:
 
 class RetrieveRequest(BaseModel):
     """Typed search query and metadata filters for hybrid DuckDB retrieval."""
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            "examples": [
+                {
+                    "query": (
+                        "How many weeks of conservative therapy are required "
+                        "before lumbar spine MRI?"
+                    ),
+                    "top_k": 5,
+                    "as_of_date": "2026-01-01",
+                    "hcpcs_code": "72148",
+                }
+            ]
+        }
+    )
 
     query: str = Field(min_length=1)
     top_k: int = Field(default=5, ge=1, le=50)
@@ -132,16 +157,41 @@ class RetrieveResponse(BaseModel):
 
 
 class AskRequest(RetrieveRequest):
-    """Request payload for stateless BYO-key RAG synthesis over retrieved policies."""
+    """Request payload for stateless RAG synthesis over retrieved policies."""
 
-    provider: LLMProvider = Field(default="openai")
+    model_config = ConfigDict(
+        json_schema_extra={
+            "examples": [
+                {
+                    "query": (
+                        "How many weeks of conservative therapy are required "
+                        "before lumbar spine MRI and what are the red flag exceptions?"
+                    ),
+                    "top_k": 5,
+                    "as_of_date": "2026-01-01",
+                    "provider": "ollama",
+                    "model": "gemma4:12b",
+                }
+            ]
+        }
+    )
+
+    provider: LLMProvider = Field(default="ollama")
     model: str | None = Field(default=None)
 
     @field_validator("model", mode="before")
     @classmethod
-    def _validate_optional_model(cls, value: Any) -> str | None:
-        cleaned = parse_optional_str(value)
-        return validate_model_name(cleaned) if cleaned is not None else None
+    def _clean_optional_model(cls, value: Any) -> str | None:
+        return parse_optional_str(value)
+
+    @model_validator(mode="after")
+    def _validate_provider_model(self) -> Self:
+        if self.model is not None:
+            self.model = validate_model_name(
+                self.model,
+                allow_tag=(self.provider == "ollama"),
+            )
+        return self
 
 
 class AskResponse(BaseModel):
@@ -360,27 +410,39 @@ def synthesize_answer(
     chunks: Sequence[RetrievedChunk],
     *,
     provider: LLMProvider,
-    api_key: str,
+    api_key: str | None = None,
     model: str | None = None,
+    ollama_base_url: str = "http://127.0.0.1:11434",
     http_client: httpx.Client | None = None,
-    timeout_seconds: float = 30.0,
+    timeout_seconds: float | None = None,
 ) -> AskResponse:
-    """Synthesize a cited Medicare coverage summary via stateless BYO-key ``httpx`` request.
+    """Synthesize a cited Medicare coverage summary via stateless ``httpx`` request.
 
-    Inputs: question, retrieved chunks, LLM provider, in-memory BYO API key, and optional model.
+    Inputs: question, retrieved chunks, LLM provider (cloud BYO-key or local ``ollama``),
+    optional in-memory BYO API key (required for cloud providers), optional model, and Ollama URL.
     Output grain: ``AskResponse`` with deterministic ``citations_verified`` provenance status.
-    Invariants: validates ``model`` against ``^[A-Za-z0-9._-]{1,64}$`` before URL construction;
-    ``api_key`` stays strictly in memory on outbound request headers and is never logged, cached,
-    persisted, or echoed in exceptions or responses.
+    Invariants: validates ``model`` before request construction (strict URL-safe regex for cloud
+    providers); ``api_key`` stays strictly in memory on outbound request headers and is never
+    logged, cached, persisted, or echoed in exceptions or responses.
     """
-    cleaned_key = api_key.strip()
-    if not cleaned_key:
-        msg = "X-LLM-API-Key header must be non-empty"
-        raise ValueError(msg)
+    if provider == "ollama":
+        cleaned_key = ""
+    else:
+        cleaned_key = (api_key or "").strip()
+        if not cleaned_key:
+            msg = "X-LLM-API-Key header must be non-empty"
+            raise ValueError(msg)
 
     raw_model = parse_optional_str(model)
     resolved_model = (
-        validate_model_name(raw_model) if raw_model is not None else _DEFAULT_MODELS[provider]
+        validate_model_name(raw_model, allow_tag=(provider == "ollama"))
+        if raw_model is not None
+        else _DEFAULT_MODELS[provider]
+    )
+    resolved_timeout = (
+        timeout_seconds
+        if timeout_seconds is not None
+        else (120.0 if provider == "ollama" else 30.0)
     )
     user_prompt = _build_user_prompt(query, chunks)
     url, headers, payload = _build_provider_request(
@@ -388,13 +450,16 @@ def synthesize_answer(
         model=resolved_model,
         api_key=cleaned_key,
         user_prompt=user_prompt,
+        ollama_base_url=ollama_base_url,
     )
 
     try:
         if http_client is not None:
-            response = http_client.post(url, headers=headers, json=payload, timeout=timeout_seconds)
+            response = http_client.post(
+                url, headers=headers, json=payload, timeout=resolved_timeout
+            )
         else:
-            with httpx.Client(timeout=timeout_seconds) as client:
+            with httpx.Client(timeout=resolved_timeout) as client:
                 response = client.post(url, headers=headers, json=payload)
     except httpx.HTTPError as exc:
         msg = f"LLM provider '{provider}' transport error: {type(exc).__name__}"
@@ -512,6 +577,7 @@ def _build_provider_request(
     model: str,
     api_key: str,
     user_prompt: str,
+    ollama_base_url: str,
 ) -> tuple[str, dict[str, str], dict[str, Any]]:
     if provider == "openai":
         return (
@@ -543,6 +609,20 @@ def _build_provider_request(
                 "temperature": 0.0,
                 "system": _SYSTEM_PROMPT,
                 "messages": [{"role": "user", "content": user_prompt}],
+            },
+        )
+    if provider == "ollama":
+        return (
+            f"{ollama_base_url.rstrip('/')}/api/chat",
+            {"Content-Type": "application/json"},
+            {
+                "model": model,
+                "stream": False,
+                "options": {"temperature": 0.0},
+                "messages": [
+                    {"role": "system", "content": _SYSTEM_PROMPT},
+                    {"role": "user", "content": user_prompt},
+                ],
             },
         )
     return (
@@ -581,6 +661,12 @@ def _extract_provider_text(provider: LLMProvider, body: Any) -> str:
             joined = "\n".join(part for part in parts if part).strip()
             if joined:
                 return joined
+    elif provider == "ollama":
+        message = body.get("message")
+        if isinstance(message, dict):
+            content = message.get("content")
+            if isinstance(content, str) and content.strip():
+                return content.strip()
     else:
         candidates = body.get("candidates")
         if isinstance(candidates, list) and candidates:

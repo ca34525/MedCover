@@ -105,11 +105,16 @@ def test_api_health_retrieve_readonly_and_swagger_docs(tmp_path: Path) -> None:
     application = create_app(settings, embed_fn=_hashed_bow_embed)
 
     with TestClient(application) as client:
-        # Built-in Swagger UI and OpenAPI schema expose /health, /retrieve, and /ask.
+        # Built-in Swagger UI and OpenAPI schema expose /health, /retrieve, and /ask with examples.
         docs_res = client.get("/docs")
         assert docs_res.status_code == 200
         openapi = client.get("/openapi.json").json()
         assert {"/health", "/retrieve", "/ask"}.issubset(set(openapi["paths"]))
+        ask_examples = openapi["components"]["schemas"]["AskRequest"]["examples"]
+        assert ask_examples[0]["provider"] == "ollama"
+        assert ask_examples[0]["model"] == "gemma4:12b"
+        retrieve_examples = openapi["components"]["schemas"]["RetrieveRequest"]["examples"]
+        assert "hcpcs_code" in retrieve_examples[0]
 
         # /health returns run_id, exact counts, and live active/retired totals via active_chunks.
         health_res = client.get("/health")
@@ -193,15 +198,44 @@ def test_api_ask_providers_model_guard_and_zero_key_leakage(
     ):
         router.route(host="testserver").pass_through()
 
-        # Missing or blank X-LLM-API-Key returns 401 without calling any upstream provider.
-        missing_res = client.post("/ask", json={"query": "lumbar spine MRI"})
+        # Missing or blank X-LLM-API-Key returns 401 for cloud providers without calling upstream.
+        missing_res = client.post("/ask", json={"query": "lumbar spine MRI", "provider": "openai"})
         assert missing_res.status_code == 401
         blank_key_res = client.post(
             "/ask",
-            json={"query": "lumbar spine MRI"},
+            json={"query": "lumbar spine MRI", "provider": "gemini"},
             headers={"X-LLM-API-Key": "   "},
         )
         assert blank_key_res.status_code == 401
+
+        # Local Ollama (default provider + gemma4:12b) works keyless without X-LLM-API-Key.
+        ollama_route = router.post("http://127.0.0.1:11434/api/chat").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "message": {
+                        "role": "assistant",
+                        "content": "Requires 6 weeks conservative therapy [L33822].",
+                    }
+                },
+            )
+        )
+        ollama_res = client.post(
+            "/ask",
+            json={
+                "query": "lumbar spine MRI conservative therapy",
+                "as_of_date": "2026-01-01",
+                "hcpcs_code": "72148",
+                "doc_type": "LCD",
+            },
+        )
+        assert ollama_res.status_code == 200
+        assert ollama_route.called
+        ollama_body = ollama_res.json()
+        assert ollama_body["provider"] == "ollama"
+        assert ollama_body["model"] == "gemma4:12b"
+        assert ollama_body["citations_verified"] is True
+        assert ollama_body["cited_doc_ids"] == ["L33822"]
 
         # Invalid model name is rejected with 422 BEFORE outbound URL construction.
         bad_model_res = client.post(
@@ -214,6 +248,15 @@ def test_api_ask_providers_model_guard_and_zero_key_leakage(
             headers={"X-LLM-API-Key": secret_key},
         )
         assert bad_model_res.status_code == 422
+        bad_ollama_model_res = client.post(
+            "/ask",
+            json={
+                "query": "lumbar spine MRI",
+                "provider": "ollama",
+                "model": "../escape:12b",
+            },
+        )
+        assert bad_ollama_model_res.status_code == 422
 
         # Grounded OpenAI synthesis returns verified citations and never echoes or logs secret_key.
         openai_route = router.post("https://api.openai.com/v1/chat/completions").mock(

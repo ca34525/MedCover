@@ -444,9 +444,43 @@ def test_byo_key_synthesis_providers_and_zero_key_leakage() -> None:
     assert secret_key not in str(gemini_route.calls[0].request.url)
     assert gemini_res.citations_verified is True
 
-    # Invalid model names (path traversal / query injection) must fail before outbound HTTP calls.
+    # Local Ollama defaults to gemma4:12b, requires no API key, and reads message.content cleanly.
+    ollama_route = respx.post("http://127.0.0.1:11434/api/chat").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "message": {
+                    "role": "assistant",
+                    "thinking": "Checking LCD L33822 conservative therapy duration...",
+                    "content": "Covered after 6 weeks of conservative therapy [L33822].",
+                }
+            },
+        )
+    )
+    ollama_res = synthesize_answer(
+        "Lumbar MRI criteria?",
+        [chunk],
+        provider="ollama",
+    )
+    assert ollama_route.called
+    ollama_req_body = json.loads(ollama_route.calls[0].request.content.decode("utf-8"))
+    assert ollama_req_body["model"] == "gemma4:12b"
+    assert ollama_req_body["stream"] is False
+    assert "authorization" not in ollama_route.calls[0].request.headers
+    assert ollama_res.model == "gemma4:12b"
+    assert ollama_res.citations_verified is True
+    assert ollama_res.cited_doc_ids == ["L33822"]
+
+    # Invalid model names (path traversal / query injection / cloud colon tags) fail fast.
     with pytest.raises(ValueError, match="model must match"):
         AskRequest(query="Lumbar MRI?", provider="gemini", model="../v1/files?key=leak")
+    with pytest.raises(ValueError, match="model must match"):
+        AskRequest(query="Lumbar MRI?", provider="gemini", model="gemma4:12b")
+    with pytest.raises(ValueError, match="model must match"):
+        AskRequest(query="Lumbar MRI?", provider="ollama", model="../etc/passwd")
+    assert AskRequest(query="Lumbar MRI?", provider="ollama", model="gemma4:12b").model == (
+        "gemma4:12b"
+    )
     with pytest.raises(ValueError, match="model must match"):
         synthesize_answer(
             "Lumbar MRI criteria?",

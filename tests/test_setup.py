@@ -29,6 +29,8 @@ def test_settings_defaults_and_medallion_paths() -> None:
     assert settings.duckdb_threads == 2
     assert settings.max_quarantine_rate == 0.10
     assert settings.min_recall_at_5 == 0.85
+    assert settings.ollama_base_url == "http://127.0.0.1:11434"
+    assert settings.ollama_timeout_seconds == 120.0
     assert settings.bronze_dir == Path("data/bronze")
     assert settings.silver_dir == Path("data/silver")
     assert settings.gold_dir == Path("data/gold")
@@ -52,9 +54,14 @@ def test_settings_rejects_invalid_chunk_bounds(monkeypatch: pytest.MonkeyPatch) 
 def test_settings_env_override(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Verify MEDCOVER_-prefixed environment variables override defaults."""
     monkeypatch.setenv("MEDCOVER_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("MEDCOVER_OLLAMA_BASE_URL", "http://host.docker.internal:11434/")
     settings = Settings()
     assert settings.data_dir == tmp_path
     assert settings.gold_dir == tmp_path / "gold"
+    assert settings.ollama_base_url == "http://host.docker.internal:11434"
+
+    with pytest.raises(ValueError, match="ollama_base_url"):
+        Settings(ollama_base_url="ftp://127.0.0.1:11434")
 
 
 def test_cli_exposes_all_spec_subcommands() -> None:

@@ -39,6 +39,17 @@ class Settings(BaseSettings):
         return value.strip() if isinstance(value, str) else value
 
     cms_api_base_url: str = Field(default="https://api.coverage.cms.gov")
+    ollama_base_url: str = Field(default="http://127.0.0.1:11434")
+    ollama_timeout_seconds: float = Field(default=120.0, gt=0.0)
+
+    @field_validator("ollama_base_url")
+    @classmethod
+    def _validate_ollama_base_url(cls, value: str) -> str:
+        cleaned = value.strip().rstrip("/")
+        if not cleaned.startswith(("http://", "https://")):
+            msg = "ollama_base_url must start with http:// or https://"
+            raise ValueError(msg)
+        return cleaned
 
     embedding_model: str = Field(default="BAAI/bge-small-en-v1.5")
     embedding_dim: int = Field(default=384, ge=1)

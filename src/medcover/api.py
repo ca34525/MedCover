@@ -55,6 +55,8 @@ class _ServingState:
     embedding_model: str
     manifest: RunManifest
     retriever: HybridRetriever
+    ollama_base_url: str
+    ollama_timeout_seconds: float
     http_client: httpx.Client | None = None
 
 
@@ -97,6 +99,8 @@ def create_app(
                 embedding_model=embedding_model,
                 manifest=manifest,
                 retriever=retriever,
+                ollama_base_url=resolved_settings.ollama_base_url,
+                ollama_timeout_seconds=resolved_settings.ollama_timeout_seconds,
                 http_client=http_client,
             )
             yield
@@ -107,8 +111,9 @@ def create_app(
         title="MedCover API",
         version=__version__,
         description=(
-            "Stateless hybrid retrieval and BYO-key RAG over the CMS Medicare Coverage Database. "
-            "Use POST /retrieve for keyless hybrid search or POST /ask with an in-memory "
+            "Stateless hybrid retrieval and RAG over the CMS Medicare Coverage Database. "
+            "Use POST /retrieve for keyless hybrid search, or POST /ask with local Ollama "
+            "(default gemma4:12b, no key needed) or cloud providers via an in-memory "
             "X-LLM-API-Key header."
         ),
         lifespan=lifespan,
@@ -142,11 +147,14 @@ def create_app(
         x_llm_api_key: str | None = Header(
             default=None,
             alias="X-LLM-API-Key",
-            description="BYO LLM provider API key kept strictly in memory and never logged.",
+            description=(
+                "BYO LLM provider API key (required for openai/anthropic/gemini; omitted for "
+                "local ollama). Kept strictly in memory and never logged."
+            ),
         ),
     ) -> AskResponse:
-        """Synthesize a citation-checked policy summary using a caller-supplied LLM API key."""
-        if x_llm_api_key is None or not x_llm_api_key.strip():
+        """Synthesize a citation-checked policy summary via local Ollama or BYO-key cloud LLM."""
+        if request.provider != "ollama" and (x_llm_api_key is None or not x_llm_api_key.strip()):
             raise HTTPException(
                 status_code=401,
                 detail="Missing or empty X-LLM-API-Key header",
@@ -161,7 +169,11 @@ def create_app(
                 provider=request.provider,
                 api_key=x_llm_api_key,
                 model=request.model,
+                ollama_base_url=state.ollama_base_url,
                 http_client=state.http_client,
+                timeout_seconds=(
+                    state.ollama_timeout_seconds if request.provider == "ollama" else 30.0
+                ),
             )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from None
