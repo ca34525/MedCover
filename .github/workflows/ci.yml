@@ -1,0 +1,542 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  gate-1-static-wheel:
+    name: "Gate 1 — Static, SQL & Clean Wheel"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          version: "0.11.32"
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+
+      - name: Sync dev environment
+        run: |
+          set -euo pipefail
+          uv python install 3.12
+          uv sync --frozen
+
+      - name: Run ruff, mypy, and sqlfluff
+        run: |
+          set -euo pipefail
+          uv run --no-sync ruff check .
+          uv run --no-sync ruff format --check .
+          uv run --no-sync mypy src
+          uv run --no-sync sqlfluff lint src/medcover/sql
+
+      - name: Build wheel and run pytest from clean non-editable venv
+        run: |
+          set -euo pipefail
+          rm -rf dist
+          uv build --wheel
+          WHEEL_PATH="$(find dist -maxdepth 1 -name 'medcover-*.whl' | head -n 1)"
+          test -n "${WHEEL_PATH}"
+
+          WHEEL_TMP="$(mktemp -d)"
+          trap 'rm -rf "${WHEEL_TMP}"' EXIT
+
+          WHEEL_VENV="${WHEEL_TMP}/venv"
+          uv venv --python 3.12 "${WHEEL_VENV}"
+          uv pip install --python "${WHEEL_VENV}/bin/python" \
+            "${WHEEL_PATH}" "pytest>=8.3.3" "respx>=0.21.1"
+
+          "${WHEEL_VENV}/bin/python" - <<'PY'
+          from pathlib import Path
+          import medcover
+          from medcover.sql import load_sql
+
+          pkg_path = Path(medcover.__file__).resolve()
+          assert "site-packages" in pkg_path.parts, f"Expected wheel install, got {pkg_path}"
+          for sql_file in (
+              "silver_policies.sql",
+              "build_index.sql",
+              "dq_invariants.sql",
+              "hybrid_search.sql",
+          ):
+              assert load_sql(sql_file).strip(), f"Missing packaged SQL resource: {sql_file}"
+          print(f"Verified non-editable wheel import and SQL resources at {pkg_path}")
+          PY
+
+          "${WHEEL_VENV}/bin/python" -m pytest
+
+  gate-2-3-wap-dq:
+    name: "Gates 2 & 3 — Pipeline Idempotency, WAP & DQ Scorecard"
+    needs: [gate-1-static-wheel]
+    runs-on: ubuntu-latest
+    env:
+      MEDCOVER_FASTEMBED_CACHE_DIR: ${{ github.workspace }}/.cache/fastembed
+      MEDCOVER_DUCKDB_EXTENSION_DIR: ${{ github.workspace }}/.cache/duckdb_extensions
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          version: "0.11.32"
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+
+      - name: Cache FastEmbed weights and DuckDB extensions
+        uses: actions/cache@v4
+        with:
+          path: |
+            .cache/fastembed
+            .cache/duckdb_extensions
+          key: medcover-runtime-assets-${{ runner.os }}-${{ hashFiles('uv.lock') }}
+
+      - name: Sync runtime environment
+        run: |
+          set -euo pipefail
+          uv python install 3.12
+          uv sync --frozen --no-dev
+          mkdir -p .cache/fastembed .cache/duckdb_extensions ci_artifacts/dq_upload
+
+      - name: Prove build idempotency and atomic WAP promotion
+        run: |
+          set -euo pipefail
+
+          # Run 1: initial build and first local WAP publish.
+          uv run --no-sync medcover build --sample
+          cp data/sample/gold/run_manifest.json ci_artifacts/manifest_run1.json
+          uv run --no-sync medcover publish --local --sample
+          cp data/sample/releases/latest.json ci_artifacts/latest_run1.json
+
+          # Guarantee a distinct UTC second in run_id for Run 2.
+          sleep 2
+
+          # Run 2: repeat build on unchanged fixtures must reuse 100% of embeddings.
+          uv run --no-sync medcover build --sample
+          cp data/sample/gold/run_manifest.json ci_artifacts/manifest_run2.json
+
+          uv run --no-sync python - <<'PY'
+          import json
+          from pathlib import Path
+
+          m1 = json.loads(Path("ci_artifacts/manifest_run1.json").read_text(encoding="utf-8"))
+          m2 = json.loads(Path("ci_artifacts/manifest_run2.json").read_text(encoding="utf-8"))
+
+          assert m1["gold_chunks"] > 0, f"Expected positive gold_chunks: {m1}"
+          assert m1["chunks_embedded"] == m1["gold_chunks"], f"Unexpected run 1 embeds: {m1}"
+          assert m1["chunks_reused"] == 0, f"Unexpected run 1 reuse: {m1}"
+
+          assert m2["run_id"] != m1["run_id"], "Expected distinct run_id on second build"
+          assert m2["gold_chunks"] == m1["gold_chunks"], f"Gold chunk count drifted: {m1} vs {m2}"
+          assert m2["silver_docs"] == m1["silver_docs"], f"Silver doc count drifted: {m1} vs {m2}"
+          assert m2["quarantined_docs"] == m1["quarantined_docs"], "Quarantine count drifted"
+          assert m2["chunks_embedded"] == 0, f"Expected 0 re-embeds on repeat run, got {m2}"
+          assert m2["chunks_reused"] == m2["gold_chunks"], f"Expected full reuse, got {m2}"
+          print(
+              f"Verified idempotency: run_id={m2['run_id']}, "
+              f"gold_chunks={m2['gold_chunks']}, chunks_embedded=0"
+          )
+          PY
+
+          # Publish Run 2 with Markdown scorecard and verify latest.json advances atomically.
+          uv run --no-sync medcover publish --local --sample \
+            --summary-out ci_artifacts/dq_upload/dq_scorecard.md
+
+          uv run --no-sync python - <<'PY'
+          import json
+          import shutil
+          from pathlib import Path
+
+          latest1 = json.loads(Path("ci_artifacts/latest_run1.json").read_text(encoding="utf-8"))
+          latest2 = json.loads(Path("data/sample/releases/latest.json").read_text(encoding="utf-8"))
+          m2 = json.loads(Path("ci_artifacts/manifest_run2.json").read_text(encoding="utf-8"))
+
+          assert latest2["run_id"] == m2["run_id"], f"latest.json mismatch: {latest2} vs {m2}"
+          assert latest2["run_id"] != latest1["run_id"], "latest.json did not advance"
+
+          release_dir = Path("data/sample/releases") / latest2["run_id"]
+          for filename in (
+              "chunks.parquet",
+              "index.duckdb",
+              "quarantine.parquet",
+              "run_manifest.json",
+              "eval_report.json",
+          ):
+              assert (release_dir / filename).is_file(), f"Missing staged file: {filename}"
+
+          upload_dir = Path("ci_artifacts/dq_upload")
+          for retained in ("run_manifest.json", "eval_report.json", "quarantine.parquet"):
+              shutil.copy2(release_dir / retained, upload_dir / retained)
+          print(f"Verified latest.json advanced: {latest1['run_id']} -> {latest2['run_id']}")
+          PY
+
+      - name: Prove single-document delta re-embedding in isolated workspace
+        run: |
+          set -euo pipefail
+          DELTA_TMP="$(mktemp -d)"
+          trap 'rm -rf "${DELTA_TMP}"' EXIT
+
+          cp -R tests/fixtures/mcd_sample "${DELTA_TMP}/fixtures"
+          mkdir -p "${DELTA_TMP}/data"
+          cp -R data/sample "${DELTA_TMP}/data/sample"
+
+          DELTA_FIXTURES="${DELTA_TMP}/fixtures" uv run --no-sync python - <<'PY'
+          import csv
+          import os
+          from pathlib import Path
+
+          csv_path = Path(os.environ["DELTA_FIXTURES"]) / "ncd_documents.csv"
+          with csv_path.open("r", encoding="utf-8", newline="") as handle:
+              reader = csv.DictReader(handle)
+              fieldnames = list(reader.fieldnames or [])
+              rows = list(reader)
+
+          mutated = False
+          for row in rows:
+              if row["doc_id"] == "NCD190.15":
+                  row["raw_html"] = (
+                      row["raw_html"]
+                      + "<p>Updated hematology documentation requirement for CI delta proof.</p>"
+                  )
+                  mutated = True
+          assert mutated, "Target fixture document NCD190.15 not found"
+
+          with csv_path.open("w", encoding="utf-8", newline="") as handle:
+              writer = csv.DictWriter(handle, fieldnames=fieldnames)
+              writer.writeheader()
+              writer.writerows(rows)
+          PY
+
+          MEDCOVER_DATA_DIR="${DELTA_TMP}/data" \
+          MEDCOVER_SAMPLE_FIXTURES_DIR="${DELTA_TMP}/fixtures" \
+            uv run --no-sync medcover build --sample
+
+          DELTA_SAMPLE="${DELTA_TMP}/data/sample" uv run --no-sync python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import pyarrow.parquet as pq
+
+          sample_dir = Path(os.environ["DELTA_SAMPLE"])
+          manifest = json.loads((sample_dir / "gold/run_manifest.json").read_text(encoding="utf-8"))
+          chunks = pq.read_table(sample_dir / "gold/chunks.parquet", columns=["doc_id"]).to_pylist()
+          ncd_chunks = sum(1 for row in chunks if row["doc_id"] == "NCD190.15")
+
+          embedded = manifest["chunks_embedded"]
+          reused = manifest["chunks_reused"]
+          total = manifest["gold_chunks"]
+
+          assert 0 < embedded < total, f"Expected strict delta re-embed, got {manifest}"
+          assert embedded <= ncd_chunks, f"Re-embedded {embedded} > {ncd_chunks} chunks in NCD190.15"
+          assert reused == total - embedded, f"Reuse accounting mismatch: {manifest}"
+          print(
+              f"Verified delta re-embed: embedded={embedded}/{total} "
+              f"(NCD190.15 chunks={ncd_chunks}), reused={reused}"
+          )
+          PY
+
+      - name: Prove WAP failure protection preserves existing latest.json
+        run: |
+          set -euo pipefail
+          WAP_TMP="$(mktemp -d)"
+          trap 'rm -rf "${WAP_TMP}"' EXIT
+
+          mkdir -p "${WAP_TMP}/data"
+          cp -R data/sample "${WAP_TMP}/data/sample"
+          cp "${WAP_TMP}/data/sample/releases/latest.json" "${WAP_TMP}/latest_before.json"
+
+          WAP_SAMPLE="${WAP_TMP}/data/sample" uv run --no-sync python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import pyarrow as pa
+          import pyarrow.parquet as pq
+
+          sample_dir = Path(os.environ["WAP_SAMPLE"])
+
+          # Assign a distinct candidate run_id and corrupt Gold chunks token_count beyond hard cap.
+          manifest_path = sample_dir / "gold/run_manifest.json"
+          manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+          manifest["run_id"] = "20990101T000000Z_corrupt"
+          manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+          chunks_path = sample_dir / "gold/chunks.parquet"
+          table = pq.read_table(chunks_path)
+          rows = table.to_pylist()
+          rows[0]["token_count"] = 9999
+          pq.write_table(pa.Table.from_pylist(rows, schema=table.schema), chunks_path)
+          PY
+
+          set +e
+          MEDCOVER_DATA_DIR="${WAP_TMP}/data" uv run --no-sync medcover publish --local --sample
+          PUBLISH_RC=$?
+          set -e
+
+          if [ "${PUBLISH_RC}" -eq 0 ]; then
+            echo "ERROR: Expected corrupted publish to fail with non-zero exit code" >&2
+            exit 1
+          fi
+
+          cmp -s "${WAP_TMP}/latest_before.json" "${WAP_TMP}/data/sample/releases/latest.json"
+          test ! -e "${WAP_TMP}/data/sample/releases/20990101T000000Z_corrupt"
+          echo "Verified WAP failure protection: publish exited ${PUBLISH_RC} and latest.json was untouched"
+
+      - name: Append DQ scorecard to GitHub Step Summary
+        run: |
+          set -euo pipefail
+          cat ci_artifacts/dq_upload/dq_scorecard.md >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload DQ scorecard and audit artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: medcover-dq-artifacts
+          path: |
+            ci_artifacts/dq_upload/run_manifest.json
+            ci_artifacts/dq_upload/eval_report.json
+            ci_artifacts/dq_upload/quarantine.parquet
+            ci_artifacts/dq_upload/dq_scorecard.md
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Stage published local WAP release for Gate 4
+        uses: actions/upload-artifact@v4
+        with:
+          name: medcover-sample-wap-release
+          path: data/sample
+          if-no-files-found: error
+          retention-days: 1
+
+  gate-4-eval-container-smoke:
+    name: "Gate 4 — GenAI Eval & Live Container Smoke"
+    needs: [gate-2-3-wap-dq]
+    runs-on: ubuntu-latest
+    env:
+      MEDCOVER_FASTEMBED_CACHE_DIR: ${{ github.workspace }}/.cache/fastembed
+      MEDCOVER_DUCKDB_EXTENSION_DIR: ${{ github.workspace }}/.cache/duckdb_extensions
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          version: "0.11.32"
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+
+      - name: Cache FastEmbed weights and DuckDB extensions
+        uses: actions/cache@v4
+        with:
+          path: |
+            .cache/fastembed
+            .cache/duckdb_extensions
+          key: medcover-runtime-assets-${{ runner.os }}-${{ hashFiles('uv.lock') }}
+
+      - name: Sync runtime environment
+        run: |
+          set -euo pipefail
+          uv python install 3.12
+          uv sync --frozen --no-dev
+
+      - name: Download staged local WAP release
+        uses: actions/download-artifact@v4
+        with:
+          name: medcover-sample-wap-release
+          path: data/sample
+
+      - name: Run GenAI golden retrieval evaluation gate
+        run: |
+          set -euo pipefail
+          uv run --no-sync medcover eval --sample
+          uv run --no-sync python - <<'PY'
+          import json
+          from pathlib import Path
+
+          report = json.loads(Path("data/sample/gold/eval_report.json").read_text(encoding="utf-8"))
+          assert report["passed"] is True, f"Eval failed: {report}"
+          assert report["recall_at_5"] >= 0.85, f"Recall@5 below gate: {report['recall_at_5']}"
+          assert report["temporal_filter_violations"] == 0, f"Temporal violations: {report}"
+          assert report["forbidden_doc_violations"] == 0, f"Forbidden doc violations: {report}"
+          print(
+              f"Verified eval gate: Recall@5={report['recall_at_5']:.3f}, "
+              f"MRR={report['mrr']:.3f}, temporal_violations=0, forbidden_violations=0"
+          )
+          PY
+
+      - name: Build production Docker image
+        run: |
+          set -euo pipefail
+          DOCKER_BUILDKIT=1 docker build -t medcover:ci .
+
+      - name: Verify offline non-root startup and live /health + /retrieve smoke
+        run: |
+          set -euo pipefail
+          chmod -R a+rX data/sample
+
+          # 1. Prove zero-network offline startup as non-root using pre-baked ONNX + DuckDB fts.
+          docker run --rm -i --network=none \
+            -v "${PWD}/data/sample:/data:ro" \
+            -e MEDCOVER_DATA_DIR=/data \
+            medcover:ci \
+            python - <<'PY'
+          import os
+          from fastapi.testclient import TestClient
+          from medcover.api import create_app
+
+          assert os.getuid() != 0, "Container must not run as root"
+          with TestClient(create_app()) as client:
+              health = client.get("/health")
+              assert health.status_code == 200, health.text
+              res = client.post(
+                  "/retrieve",
+                  json={
+                      "query": "lumbar spine MRI conservative therapy",
+                      "as_of_date": "2026-01-01",
+                      "hcpcs_code": "72148",
+                  },
+              )
+              assert res.status_code == 200, res.text
+              assert len(res.json()["chunks"]) > 0
+          print(f"Verified offline non-root startup (uid={os.getuid()}) with --network=none")
+          PY
+
+          # 2. Boot live container against staged WAP release and assert /health + /retrieve.
+          CONTAINER_NAME="medcover-smoke"
+          SMOKE_TMP="$(mktemp -d)"
+
+          cleanup() {
+            local rc=$?
+            if [ "${rc}" -ne 0 ]; then
+              echo "=== Container smoke failed (exit ${rc}) — dumping container state and logs ===" >&2
+              docker ps -a --filter "name=${CONTAINER_NAME}" >&2 || true
+              docker logs "${CONTAINER_NAME}" >&2 || true
+            fi
+            docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
+            rm -rf "${SMOKE_TMP}"
+          }
+          trap cleanup EXIT
+
+          docker run -d \
+            --name "${CONTAINER_NAME}" \
+            -p 127.0.0.1:8000:8000 \
+            -v "${PWD}/data/sample:/data:ro" \
+            -e MEDCOVER_DATA_DIR=/data \
+            medcover:ci
+
+          READY=0
+          for attempt in $(seq 1 30); do
+            if [ "$(docker inspect -f '{{.State.Running}}' "${CONTAINER_NAME}" 2>/dev/null || echo false)" != "true" ]; then
+              echo "ERROR: Container exited prematurely before becoming healthy" >&2
+              exit 1
+            fi
+            if curl -fsS http://127.0.0.1:8000/health -o "${SMOKE_TMP}/health.json"; then
+              READY=1
+              break
+            fi
+            sleep 1
+          done
+
+          if [ "${READY}" -ne 1 ]; then
+            echo "ERROR: Timed out waiting for GET /health on container ${CONTAINER_NAME}" >&2
+            exit 1
+          fi
+
+          SMOKE_HEALTH="${SMOKE_TMP}/health.json" uv run --no-sync python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import httpx
+
+          latest = json.loads(Path("data/sample/releases/latest.json").read_text(encoding="utf-8"))
+          manifest = json.loads(
+              (Path("data/sample/releases") / latest["run_id"] / "run_manifest.json").read_text(
+                  encoding="utf-8"
+              )
+          )
+          health = json.loads(Path(os.environ["SMOKE_HEALTH"]).read_text(encoding="utf-8"))
+
+          assert health["status"] == "ok", f"Unexpected health status: {health}"
+          assert health["run_id"] == latest["run_id"], f"run_id mismatch: {health} vs {latest}"
+          assert health["chunk_count"] == manifest["gold_chunks"], f"chunk_count mismatch: {health}"
+          assert health["doc_count"] == manifest["silver_docs"], f"doc_count mismatch: {health}"
+          assert health["active_docs"] + health["retired_docs"] == health["doc_count"]
+          assert health["active_docs"] > 0 and health["retired_docs"] > 0
+          assert health["embedding_model"] == latest["embedding_model"]
+
+          base_url = "http://127.0.0.1:8000"
+          with httpx.Client(base_url=base_url, timeout=15.0) as client:
+              # Active version check (as_of_date=2026-01-01 -> L33822 v12 only).
+              r_current = client.post(
+                  "/retrieve",
+                  json={
+                      "query": "lumbar spine MRI conservative therapy",
+                      "as_of_date": "2026-01-01",
+                      "hcpcs_code": "72148",
+                      "doc_type": "LCD",
+                  },
+              )
+              assert r_current.status_code == 200, r_current.text
+              current_chunks = r_current.json()["chunks"]
+              assert len(current_chunks) > 0
+              assert {(c["doc_id"], c["version"]) for c in current_chunks} == {("L33822", 12)}
+
+              # Historical point-in-time check (as_of_date=2021-06-01 -> L33822 v11 only).
+              r_hist = client.post(
+                  "/retrieve",
+                  json={
+                      "query": "lumbar spine MRI conservative therapy",
+                      "as_of_date": "2021-06-01",
+                      "hcpcs_code": "72148",
+                      "doc_type": "LCD",
+                  },
+              )
+              assert r_hist.status_code == 200, r_hist.text
+              hist_chunks = r_hist.json()["chunks"]
+              assert len(hist_chunks) > 0
+              assert {(c["doc_id"], c["version"]) for c in hist_chunks} == {("L33822", 11)}
+
+              # Retired policy excluded on 2026-01-01, recovered on 2023-06-01.
+              r_retired_now = client.post(
+                  "/retrieve",
+                  json={
+                      "query": "Roux-en-Y gastric bypass bariatric surgery",
+                      "as_of_date": "2026-01-01",
+                      "hcpcs_code": "43644",
+                  },
+              )
+              assert r_retired_now.status_code == 200, r_retired_now.text
+              assert "L33381" not in {c["doc_id"] for c in r_retired_now.json()["chunks"]}
+
+              r_retired_2023 = client.post(
+                  "/retrieve",
+                  json={
+                      "query": "Roux-en-Y gastric bypass bariatric surgery",
+                      "as_of_date": "2023-06-01",
+                      "hcpcs_code": "43644",
+                  },
+              )
+              assert r_retired_2023.status_code == 200, r_retired_2023.text
+              assert "L33381" in {c["doc_id"] for c in r_retired_2023.json()["chunks"]}
+
+          print(
+              f"Verified live container smoke: run_id={health['run_id']}, "
+              f"chunks={health['chunk_count']}, active_docs={health['active_docs']}, "
+              f"retired_docs={health['retired_docs']}"
+          )
+          PY
